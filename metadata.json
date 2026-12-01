@@ -1,0 +1,6 @@
+{
+  "name": "SignGlove",
+  "description": "Real-time BLE sensor telemetry monitor for ESP32-C3 SignGlove (C1.0) with 5 flex sensors and dual MPU6050 IMUs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

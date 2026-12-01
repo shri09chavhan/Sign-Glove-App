@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">SignGlove</string>
+    <string name="tab_monitor">Monitor</string>
+    <string name="tab_charts">Charts</string>
+    <string name="tab_device">Device</string>
+    <string name="action_scan">Scan</string>
+    <string name="action_stop_scan">Stop</string>
+    <string name="action_connect">Connect</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_start_stream">Start 50 Hz</string>
+    <string name="action_stop_stream">Stop Stream</string>
+    <string name="action_poll_status">Poll Status</string>
+    <string name="action_grant_permissions">Grant Bluetooth Permissions</string>
+    <string name="action_enable_bluetooth">Enable Bluetooth</string>
+    <string name="status_disconnected">Disconnected</string>
+    <string name="status_scanning">Scanning</string>
+    <string name="status_connecting">Connecting</string>
+    <string name="status_connected">Connected</string>
+    <string name="status_streaming">Streaming 50 Hz</string>
+    <string name="cd_theme_toggle">Toggle light or dark theme</string>
+    <string name="cd_bluetooth_icon">Bluetooth status</string>
+    <string name="cd_hand_visualizer">Interactive five finger flex sensor glove diagram</string>
+    <string name="cd_imu_horizon">Live IMU pitch and roll orientation indicator</string>
+    <string name="cd_signal_strength">Bluetooth signal strength</string>
+    <string name="cd_freeze_charts">Pause or resume waveform graphs</string>
+</resources>
