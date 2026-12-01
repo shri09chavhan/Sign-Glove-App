@@ -21,6 +21,7 @@ import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -28,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.ArrayDeque
 
 /**
@@ -46,11 +48,16 @@ class SignGloveBleManager(private val context: Context) {
     private val gattQueueLock = Any()
     private val gattQueue = ArrayDeque<GattOperation>()
     private var gattOpInFlight = false
+    private var inFlightCompletion: CompletableDeferred<Boolean>? = null
 
     private var activeGatt: BluetoothGatt? = null
     private var sensorChar: BluetoothGattCharacteristic? = null
     private var controlChar: BluetoothGattCharacteristic? = null
     private var statusChar: BluetoothGattCharacteristic? = null
+    private var audioChar: BluetoothGattCharacteristic? = null
+
+    private val _audioCharacteristicAvailable = MutableStateFlow(false)
+    val audioCharacteristicAvailable: StateFlow<Boolean> = _audioCharacteristicAvailable.asStateFlow()
 
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
@@ -305,6 +312,8 @@ class SignGloveBleManager(private val context: Context) {
         sensorChar = null
         controlChar = null
         statusChar = null
+        audioChar = null
+        _audioCharacteristicAvailable.value = false
 
         if (gatt != null) {
             try {
@@ -362,6 +371,64 @@ class SignGloveBleManager(private val context: Context) {
                 SignGloveContract.getStatusCommand()
             )
         )
+    }
+
+    /**
+     * Sends C1.1 CONTROL opcode 0x50 (AUDIO_START) and waits for the BLE write callback
+     * so the ESP32 clears its audio ring buffer and resets sequence tracking before PCM packets arrive.
+     */
+    suspend fun sendAudioStart(): Boolean {
+        val control = controlChar ?: return false
+        if (_connectionState.value != BleConnectionState.CONNECTED) return false
+        val completion = CompletableDeferred<Boolean>()
+        enqueueGattOp(
+            GattOperation.WriteCharacteristic(
+                characteristic = control,
+                payload = SignGloveContract.audioStartCommand(),
+                writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+                completion = completion
+            )
+        )
+        return withTimeoutOrNull(1_500L) { completion.await() } ?: false
+    }
+
+    /**
+     * Sends C1.1 CONTROL opcode 0x51 (AUDIO_STOP) to fade out and mute MAX98357A.
+     */
+    fun sendAudioStop() {
+        val control = controlChar ?: return
+        if (_connectionState.value != BleConnectionState.CONNECTED) return
+        enqueueGattOp(
+            GattOperation.WriteCharacteristic(
+                characteristic = control,
+                payload = SignGloveContract.audioStopCommand(),
+                writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+            )
+        )
+    }
+
+    /**
+     * Writes a single C1.1 AUDIO packet (4-byte LE seq + even-length 16 kHz mono PCM) using
+     * WRITE_TYPE_NO_RESPONSE and awaits the controller's TX acceptance callback.
+     */
+    suspend fun writeAudioPacket(payload: ByteArray): Boolean {
+        val audio = audioChar ?: return false
+        if (_connectionState.value != BleConnectionState.CONNECTED) return false
+        val completion = CompletableDeferred<Boolean>()
+        val writeType = if ((audio.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
+            BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+        } else {
+            BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+        }
+        enqueueGattOp(
+            GattOperation.WriteCharacteristic(
+                characteristic = audio,
+                payload = payload,
+                writeType = writeType,
+                completion = completion
+            )
+        )
+        return withTimeoutOrNull(400L) { completion.await() } ?: false
     }
 
     fun release() {
@@ -447,6 +514,9 @@ class SignGloveBleManager(private val context: Context) {
             sensorChar = service.getCharacteristic(SignGloveContract.SENSOR_UUID)
             controlChar = service.getCharacteristic(SignGloveContract.CONTROL_UUID)
             statusChar = service.getCharacteristic(SignGloveContract.STATUS_UUID)
+            // Optional for backward compatibility with C1.0 sensor-only firmware
+            audioChar = service.getCharacteristic(SignGloveContract.AUDIO_UUID)
+            _audioCharacteristicAvailable.value = audioChar != null
 
             if (sensorChar == null || controlChar == null || statusChar == null) {
                 _events.tryEmit("Incomplete C1.0 characteristics on device")
@@ -497,7 +567,7 @@ class SignGloveBleManager(private val context: Context) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 _events.tryEmit("Failed to enable notifications (status $status)")
             }
-            onGattOpCompleted()
+            onGattOpCompleted(status == BluetoothGatt.GATT_SUCCESS)
         }
 
         override fun onCharacteristicWrite(
@@ -506,10 +576,10 @@ class SignGloveBleManager(private val context: Context) {
             status: Int
         ) {
             if (gatt != activeGatt) return
-            if (status != BluetoothGatt.GATT_SUCCESS) {
+            if (status != BluetoothGatt.GATT_SUCCESS && characteristic.uuid != SignGloveContract.AUDIO_UUID) {
                 _events.tryEmit("Control write failed (status $status)")
             }
-            onGattOpCompleted()
+            onGattOpCompleted(status == BluetoothGatt.GATT_SUCCESS)
         }
 
         // Android 13+ (API 33+)
@@ -545,7 +615,7 @@ class SignGloveBleManager(private val context: Context) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 handleCharacteristicPayload(characteristic.uuid, value)
             }
-            onGattOpCompleted()
+            onGattOpCompleted(status == BluetoothGatt.GATT_SUCCESS)
         }
 
         // Legacy API 24-32
@@ -560,7 +630,7 @@ class SignGloveBleManager(private val context: Context) {
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 characteristic.value?.let { handleCharacteristicPayload(characteristic.uuid, it) }
             }
-            onGattOpCompleted()
+            onGattOpCompleted(status == BluetoothGatt.GATT_SUCCESS)
         }
 
         override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
@@ -588,10 +658,18 @@ class SignGloveBleManager(private val context: Context) {
     }
 
     private sealed interface GattOperation {
-        data class EnableNotify(val characteristic: BluetoothGattCharacteristic) : GattOperation
+        val completion: CompletableDeferred<Boolean>?
+
+        data class EnableNotify(
+            val characteristic: BluetoothGattCharacteristic,
+            override val completion: CompletableDeferred<Boolean>? = null
+        ) : GattOperation
+
         data class WriteCharacteristic(
             val characteristic: BluetoothGattCharacteristic,
-            val payload: ByteArray
+            val payload: ByteArray,
+            val writeType: Int = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT,
+            override val completion: CompletableDeferred<Boolean>? = null
         ) : GattOperation
     }
 
@@ -604,34 +682,49 @@ class SignGloveBleManager(private val context: Context) {
         }
     }
 
-    private fun onGattOpCompleted() {
+    private fun onGattOpCompleted(success: Boolean) {
+        val finished: CompletableDeferred<Boolean>?
         synchronized(gattQueueLock) {
+            finished = inFlightCompletion
+            inFlightCompletion = null
             gattOpInFlight = false
             drainNextGattOpLocked()
         }
+        finished?.complete(success)
     }
 
     private fun clearGattQueue() {
+        val cancelled = mutableListOf<CompletableDeferred<Boolean>>()
         synchronized(gattQueueLock) {
-            gattQueue.clear()
+            inFlightCompletion?.let { cancelled.add(it) }
+            inFlightCompletion = null
+            while (gattQueue.isNotEmpty()) {
+                gattQueue.pollFirst()?.completion?.let { cancelled.add(it) }
+            }
             gattOpInFlight = false
         }
+        cancelled.forEach { it.complete(false) }
     }
 
     @SuppressLint("MissingPermission")
     private fun drainNextGattOpLocked() {
         val gatt = activeGatt ?: run {
-            gattQueue.clear()
+            while (gattQueue.isNotEmpty()) {
+                gattQueue.pollFirst()?.completion?.complete(false)
+            }
             gattOpInFlight = false
             return
         }
         if (!hasConnectPermission()) {
-            gattQueue.clear()
+            while (gattQueue.isNotEmpty()) {
+                gattQueue.pollFirst()?.completion?.complete(false)
+            }
             gattOpInFlight = false
             return
         }
         val next = gattQueue.pollFirst() ?: return
         gattOpInFlight = true
+        inFlightCompletion = next.completion
 
         val dispatched = when (next) {
             is GattOperation.EnableNotify -> {
@@ -645,12 +738,15 @@ class SignGloveBleManager(private val context: Context) {
             }
 
             is GattOperation.WriteCharacteristic -> {
-                writeCharacteristicCompat(gatt, next.characteristic, next.payload)
+                writeCharacteristicCompat(gatt, next.characteristic, next.payload, next.writeType)
             }
         }
 
         if (!dispatched) {
+            val failed = inFlightCompletion
+            inFlightCompletion = null
             gattOpInFlight = false
+            failed?.complete(false)
             drainNextGattOpLocked()
         }
     }
@@ -679,17 +775,18 @@ class SignGloveBleManager(private val context: Context) {
     private fun writeCharacteristicCompat(
         gatt: BluetoothGatt,
         characteristic: BluetoothGattCharacteristic,
-        payload: ByteArray
+        payload: ByteArray,
+        writeType: Int
     ): Boolean {
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 gatt.writeCharacteristic(
                     characteristic,
                     payload,
-                    BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    writeType
                 ) == BluetoothGatt.GATT_SUCCESS
             } else {
-                characteristic.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                characteristic.writeType = writeType
                 characteristic.value = payload
                 gatt.writeCharacteristic(characteristic)
             }

@@ -2,6 +2,7 @@
     <string name="app_name">SignGlove</string>
     <string name="tab_monitor">Monitor</string>
     <string name="tab_charts">Charts</string>
+    <string name="tab_speech">Speech</string>
     <string name="tab_device">Device</string>
     <string name="action_scan">Scan</string>
     <string name="action_stop_scan">Stop</string>
@@ -12,6 +13,9 @@
     <string name="action_poll_status">Poll Status</string>
     <string name="action_grant_permissions">Grant Bluetooth Permissions</string>
     <string name="action_enable_bluetooth">Enable Bluetooth</string>
+    <string name="action_send_test_audio">Send Test Audio</string>
+    <string name="action_speak_to_glove">Speak to Glove</string>
+    <string name="action_stop_audio">Stop Audio</string>
     <string name="status_disconnected">Disconnected</string>
     <string name="status_scanning">Scanning</string>
     <string name="status_connecting">Connecting</string>
@@ -23,4 +27,6 @@
     <string name="cd_imu_horizon">Live IMU pitch and roll orientation indicator</string>
     <string name="cd_signal_strength">Bluetooth signal strength</string>
     <string name="cd_freeze_charts">Pause or resume waveform graphs</string>
+    <string name="cd_audio_waveform">Prepared 16 kHz audio waveform preview</string>
+    <string name="cd_clear_tts_text">Clear speech input text</string>
 </resources>

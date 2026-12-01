@@ -505,8 +505,19 @@ private fun FirmwareStatusCard(
                 } ?: "—"
             )
             DiagnosticRow(
+                "BLE PCM Audio",
+                status?.let {
+                    if (it.hasAudioPlayback || state.audio.audioCharacteristicAvailable) {
+                        "READY · ring free ${it.audioFree} B"
+                    } else {
+                        "Unavailable (C1.0)"
+                    }
+                } ?: if (state.audio.audioCharacteristicAvailable) "7d5a0005 detected" else "—",
+                highlightOk = status?.hasAudioPlayback ?: state.audio.audioCharacteristicAvailable.takeIf { state.isConnected }
+            )
+            DiagnosticRow(
                 "Capabilities",
-                status?.let { "0x%02X · audio_free=${it.audioFree}".format(it.caps) } ?: "—"
+                status?.let { "0x%02X · audio_free=${it.audioFree} B".format(it.caps) } ?: "—"
             )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -636,7 +647,7 @@ private fun ContractPacketInspectorCard(state: SignGloveUiState) {
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
-                text = "Raw Wire Inspector (C1.0)",
+                text = "Raw Wire Inspector (C1.1)",
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )
@@ -645,7 +656,7 @@ private fun ContractPacketInspectorCard(state: SignGloveUiState) {
             HexBlock(title = "STATUS (11 B · 7d5a0004)", hex = statusHex)
 
             Text(
-                text = "Service: ${SignGloveContract.SERVICE_UUID}",
+                text = "Service: ${SignGloveContract.SERVICE_UUID}\nAudio TX: ${SignGloveContract.AUDIO_UUID} (4B seq + 16kHz PCM)",
                 fontFamily = TelemetryMonoFontFamily,
                 fontSize = 10.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -22,9 +22,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Sensors
 import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.outlined.Bluetooth
+import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.Sensors
 import androidx.compose.material.icons.outlined.ShowChart
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -67,6 +69,7 @@ import com.example.ble.BleConnectionState
 import com.example.ui.screens.ChartsScreen
 import com.example.ui.screens.DeviceScreen
 import com.example.ui.screens.MonitorScreen
+import com.example.ui.screens.SpeechScreen
 import com.example.ui.theme.SignGloveTheme
 import com.example.ui.theme.TelemetryMonoFontFamily
 
@@ -248,6 +251,26 @@ fun SignGloveApp(
                                 onSetImu2Mode = viewModel::setImu2ChartMode
                             )
 
+                            AppTab.SPEECH -> SpeechScreen(
+                                state = uiState,
+                                onOpenScannerAndScan = {
+                                    currentTab = AppTab.DEVICE
+                                    if (!uiState.hasPermissions) {
+                                        permissionLauncher.launch(viewModel.requiredPermissions())
+                                    } else if (!uiState.bluetoothEnabled) {
+                                        enableBtLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                                    } else {
+                                        viewModel.startScan()
+                                    }
+                                },
+                                onTtsTextChange = viewModel::updateTtsInputText,
+                                onSpeechRateChange = viewModel::updateSpeechRate,
+                                onSpeakToGlove = viewModel::speakTextToGlove,
+                                onSelectTestPattern = viewModel::selectTestAudioPattern,
+                                onSendTestAudio = viewModel::sendTestAudio,
+                                onStopAudio = viewModel::stopAudioStream
+                            )
+
                             AppTab.DEVICE -> DeviceScreen(
                                 state = uiState,
                                 onRequestPermissions = {
@@ -314,11 +337,13 @@ private fun LiveStatusPill(state: SignGloveUiState) {
 private fun tabLabel(tab: AppTab): String = when (tab) {
     AppTab.MONITOR -> stringResource(R.string.tab_monitor)
     AppTab.CHARTS -> stringResource(R.string.tab_charts)
+    AppTab.SPEECH -> stringResource(R.string.tab_speech)
     AppTab.DEVICE -> stringResource(R.string.tab_device)
 }
 
 private fun tabIcon(tab: AppTab, selected: Boolean) = when (tab) {
     AppTab.MONITOR -> if (selected) Icons.Filled.Sensors else Icons.Outlined.Sensors
     AppTab.CHARTS -> if (selected) Icons.Filled.ShowChart else Icons.Outlined.ShowChart
+    AppTab.SPEECH -> if (selected) Icons.Filled.RecordVoiceOver else Icons.Outlined.RecordVoiceOver
     AppTab.DEVICE -> if (selected) Icons.Filled.Bluetooth else Icons.Outlined.Bluetooth
 }

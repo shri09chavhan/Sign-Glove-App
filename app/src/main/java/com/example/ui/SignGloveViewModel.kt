@@ -5,6 +5,11 @@ import android.content.Context
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.audio.PcmAudioConverter
+import com.example.audio.PreparedPcmAudio
+import com.example.audio.TestAudioPattern
+import com.example.audio.TtsEngineState
+import com.example.audio.TtsSynthesizer
 import com.example.ble.BleConnectionState
 import com.example.ble.DiscoveredDevice
 import com.example.ble.FlexCalibration
@@ -13,6 +18,9 @@ import com.example.ble.SensorPacket
 import com.example.ble.SignGloveBleManager
 import com.example.ble.SignGloveContract
 import com.example.ble.StatusPacket
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,16 +28,46 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 enum class AppTab {
     MONITOR,
     CHARTS,
+    SPEECH,
     DEVICE
 }
 
 enum class ImuChartMode {
     ACCEL,
     GYRO
+}
+
+enum class AudioTransferPhase {
+    IDLE,
+    SYNTHESIZING,
+    STREAMING,
+    DRAINING
+}
+
+data class AudioUiState(
+    val audioCharacteristicAvailable: Boolean = false,
+    val ttsEngineState: TtsEngineState = TtsEngineState.INITIALIZING,
+    val ttsInputText: String = "",
+    val speechRate: Float = 1.0f,
+    val selectedTestPattern: TestAudioPattern = TestAudioPattern.CHIME,
+    val phase: AudioTransferPhase = AudioTransferPhase.IDLE,
+    val activeLabel: String = "",
+    val sourceInfo: String = "",
+    val waveformPreview: List<Float> = emptyList(),
+    val progress: Float = 0f,
+    val packetsSent: Int = 0,
+    val totalPackets: Int = 0,
+    val bytesSent: Int = 0,
+    val totalBytes: Int = 0,
+    val durationMs: Int = 0
+) {
+    val isBusy: Boolean
+        get() = phase != AudioTransferPhase.IDLE
 }
 
 data class ChartHistorySnapshot(
@@ -61,6 +99,7 @@ data class SignGloveUiState(
     val imu1ChartMode: ImuChartMode = ImuChartMode.ACCEL,
     val imu2ChartMode: ImuChartMode = ImuChartMode.ACCEL,
     val chartHistory: ChartHistorySnapshot = ChartHistorySnapshot(),
+    val audio: AudioUiState = AudioUiState(),
     val darkTheme: Boolean = true,
     val bannerMessage: String? = null
 ) {
@@ -69,6 +108,9 @@ data class SignGloveUiState(
 
     val isStreaming: Boolean
         get() = isConnected && (latestStatus?.isSigningMode == true || linkMetrics.packetRateHz > 1f)
+
+    val canSendBleAudio: Boolean
+        get() = isConnected && audio.audioCharacteristicAvailable
 
     val filteredDevices: List<DiscoveredDevice>
         get() = if (filterSignGloveOnly) {
@@ -81,6 +123,7 @@ data class SignGloveUiState(
 class SignGloveViewModel(application: Application) : AndroidViewModel(application) {
 
     private val bleManager = SignGloveBleManager(application.applicationContext)
+    private val ttsSynthesizer = TtsSynthesizer(application.applicationContext)
     private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     private val _uiState = MutableStateFlow(
@@ -107,6 +150,9 @@ class SignGloveViewModel(application: Application) : AndroidViewModel(applicatio
     private var droppedPackets = 0L
     private var lastSeq: Int? = null
     private var chartDirty = false
+
+    // Active BLE PCM streaming job
+    private var audioStreamJob: Job? = null
 
     init {
         observeBleFlows()
@@ -135,11 +181,13 @@ class SignGloveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun connect(device: DiscoveredDevice) {
+        stopAudioPlayback(sendStopOpcode = false)
         resetSessionTelemetry()
         bleManager.connect(device.address, device.name, autoStartStream = true)
     }
 
     fun disconnect() {
+        stopAudioPlayback(sendStopOpcode = true)
         bleManager.disconnect()
         resetSessionTelemetry()
     }
@@ -154,6 +202,263 @@ class SignGloveViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun pollStatus() {
         bleManager.requestStatus()
+    }
+
+    fun sendAudioStartOpcode() {
+        viewModelScope.launch {
+            bleManager.sendAudioStart()
+        }
+    }
+
+    fun sendAudioStopOpcode() {
+        stopAudioPlayback(sendStopOpcode = true)
+    }
+
+    fun updateTtsInputText(text: String) {
+        _uiState.update { it.copy(audio = it.audio.copy(ttsInputText = text)) }
+    }
+
+    fun updateSpeechRate(rate: Float) {
+        _uiState.update {
+            it.copy(audio = it.audio.copy(speechRate = rate.coerceIn(0.75f, 1.5f)))
+        }
+    }
+
+    fun selectTestAudioPattern(pattern: TestAudioPattern) {
+        _uiState.update {
+            it.copy(audio = it.audio.copy(selectedTestPattern = pattern))
+        }
+    }
+
+    /**
+     * Generates a 16 kHz mono 16-bit LE PCM test clip and streams it over C1.1 AUDIO_UUID.
+     */
+    fun sendTestAudio() {
+        if (!ensureAudioReady()) return
+        val pattern = _uiState.value.audio.selectedTestPattern
+        audioStreamJob?.cancel()
+        audioStreamJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    audio = it.audio.copy(
+                        phase = AudioTransferPhase.SYNTHESIZING,
+                        activeLabel = "Generating ${pattern.label} test tone...",
+                        progress = 0f
+                    )
+                )
+            }
+            val prepared = withContext(Dispatchers.Default) {
+                PcmAudioConverter.generateTestAudio(pattern)
+            }
+            streamPreparedPcm(prepared, label = "Test Audio (${pattern.label})")
+        }
+    }
+
+    /**
+     * Converts input text via Android TextToSpeech -> 16 kHz mono 16-bit LE PCM and streams to ESP32-C3.
+     */
+    fun speakTextToGlove() {
+        val text = _uiState.value.audio.ttsInputText.trim()
+        if (text.isEmpty()) {
+            showBanner("Enter text to synthesize and send to SignGlove")
+            return
+        }
+        if (!ensureAudioReady()) return
+
+        val speechRate = _uiState.value.audio.speechRate
+        audioStreamJob?.cancel()
+        audioStreamJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    audio = it.audio.copy(
+                        phase = AudioTransferPhase.SYNTHESIZING,
+                        activeLabel = "Synthesizing speech via Android TTS...",
+                        progress = 0f
+                    )
+                )
+            }
+
+            val result = ttsSynthesizer.synthesizeTo16kPcm(text, speechRate)
+            val prepared = result.getOrElse { error ->
+                _uiState.update {
+                    it.copy(
+                        audio = it.audio.copy(
+                            phase = AudioTransferPhase.IDLE,
+                            activeLabel = ""
+                        ),
+                        bannerMessage = error.message ?: "TTS synthesis failed"
+                    )
+                }
+                return@launch
+            }
+
+            streamPreparedPcm(prepared, label = "Speaking: \"${text.take(28)}\"")
+        }
+    }
+
+    fun stopAudioStream() {
+        stopAudioPlayback(sendStopOpcode = true)
+    }
+
+    fun stopAudioPlayback(sendStopOpcode: Boolean = true) {
+        audioStreamJob?.cancel()
+        audioStreamJob = null
+        if (sendStopOpcode && _uiState.value.isConnected) {
+            bleManager.sendAudioStop()
+        }
+        _uiState.update {
+            it.copy(
+                audio = it.audio.copy(
+                    phase = AudioTransferPhase.IDLE,
+                    activeLabel = "",
+                    progress = 0f
+                )
+            )
+        }
+    }
+
+    private fun ensureAudioReady(): Boolean {
+        val state = _uiState.value
+        if (!state.isConnected) {
+            showBanner("Connect to your SignGlove over BLE first")
+            return false
+        }
+        if (!state.audio.audioCharacteristicAvailable) {
+            showBanner("BLE Audio characteristic (7d5a0005) not found — flash C1.1 firmware")
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Streams 16 kHz mono signed 16-bit LE PCM packets to ESP32-C3 C1.1:
+     * 1. Writes CONTROL 0x50 (AUDIO_START) and waits for ack.
+     * 2. Appends 200 ms trailing silence so the final syllable drains through I2S cleanly.
+     * 3. Sends a ~180 ms pre-fill burst to cross ESP32 AUDIO_START_BYTES immediately.
+     * 4. Clock-paces remaining packets at exact 32,000 B/s with audio_free backpressure.
+     * 5. Waits for playback drain, then sends CONTROL 0x51 (AUDIO_STOP) to fade & mute MAX98357A.
+     */
+    private suspend fun streamPreparedPcm(prepared: PreparedPcmAudio, label: String) {
+        val paddedPcm = PcmAudioConverter.appendTrailingSilence(prepared.pcmBytes, silenceMs = 200)
+        val chunkBytes = SignGloveContract.computeAudioPcmChunkBytes(_uiState.value.linkMetrics.negotiatedMtu)
+        val totalChunks = (paddedPcm.size + chunkBytes - 1) / chunkBytes
+
+        _uiState.update {
+            it.copy(
+                audio = it.audio.copy(
+                    phase = AudioTransferPhase.STREAMING,
+                    activeLabel = label,
+                    sourceInfo = prepared.sourceInfo,
+                    waveformPreview = prepared.waveformPreview,
+                    progress = 0f,
+                    packetsSent = 0,
+                    totalPackets = totalChunks,
+                    bytesSent = 0,
+                    totalBytes = paddedPcm.size,
+                    durationMs = prepared.durationMs
+                )
+            )
+        }
+
+        try {
+            val started = bleManager.sendAudioStart()
+            if (!started) {
+                showBanner("Failed to send AUDIO_START (0x50) to SignGlove")
+                return
+            }
+
+            var seq = 0L
+            var offset = 0
+            var bytesSent = 0
+            var streamStartNs = 0L
+            val prefillBytes = AUDIO_PREFILL_BYTES
+
+            while (offset < paddedPcm.size) {
+                if (!_uiState.value.isConnected) {
+                    showBanner("Audio stopped: SignGlove disconnected")
+                    return
+                }
+
+                // Respect ESP32 ring-buffer free bytes when C1.1 reports low headroom
+                val ringFree = _uiState.value.latestStatus?.audioFree
+                if (ringFree != null && ringFree in 1..2048) {
+                    delay(25L)
+                }
+
+                var sliceLen = minOf(chunkBytes, paddedPcm.size - offset)
+                sliceLen = sliceLen and 1.inv() // guarantee even 16-bit PCM byte length
+                if (sliceLen < 2) break
+
+                val packet = SignGloveContract.buildAudioPacket(seq, paddedPcm, offset, sliceLen)
+                val ok = bleManager.writeAudioPacket(packet)
+                if (!ok) {
+                    // Single brief retry on transient BLE congestion
+                    delay(10L)
+                    if (!bleManager.writeAudioPacket(packet)) {
+                        showBanner("BLE audio write interrupted at packet #$seq")
+                        return
+                    }
+                }
+
+                seq++
+                offset += sliceLen
+                bytesSent += sliceLen
+
+                if (bytesSent >= prefillBytes && streamStartNs == 0L) {
+                    streamStartNs = SystemClock.elapsedRealtimeNanos()
+                }
+
+                // Update UI progress smoothly (~every 4 packets or on final packet)
+                if (seq % 4L == 0L || offset >= paddedPcm.size) {
+                    val progress = (bytesSent.toFloat() / paddedPcm.size.toFloat()).coerceIn(0f, 1f)
+                    _uiState.update {
+                        it.copy(
+                            audio = it.audio.copy(
+                                progress = progress,
+                                packetsSent = seq.toInt(),
+                                bytesSent = bytesSent
+                            )
+                        )
+                    }
+                }
+
+                // Clock-synchronized real-time pacing at 32,000 bytes/sec after pre-fill cushion
+                if (streamStartNs != 0L && offset < paddedPcm.size) {
+                    val bytesAfterPrefill = (bytesSent - prefillBytes).coerceAtLeast(0)
+                    val targetElapsedMs = (bytesAfterPrefill * 1000L) / SignGloveContract.AUDIO_BYTES_PER_SECOND
+                    val actualElapsedMs = (SystemClock.elapsedRealtimeNanos() - streamStartNs) / 1_000_000L
+                    val aheadMs = targetElapsedMs - actualElapsedMs
+                    if (aheadMs > 2L) {
+                        delay(aheadMs.coerceAtMost(40L))
+                    }
+                }
+            }
+
+            // Let prefill cushion drain cleanly through ESP32 I2S DMA before sending AUDIO_STOP
+            _uiState.update {
+                it.copy(
+                    audio = it.audio.copy(
+                        phase = AudioTransferPhase.DRAINING,
+                        activeLabel = "Finishing playback...",
+                        progress = 1f
+                    )
+                )
+            }
+            delay(AUDIO_DRAIN_WAIT_MS)
+            bleManager.sendAudioStop()
+            showBanner("Played $label on SignGlove (${prepared.durationMs} ms)")
+        } catch (ce: CancellationException) {
+            throw ce
+        } finally {
+            _uiState.update {
+                it.copy(
+                    audio = it.audio.copy(
+                        phase = AudioTransferPhase.IDLE,
+                        activeLabel = ""
+                    )
+                )
+            }
+        }
     }
 
     fun toggleFilterSignGloveOnly() {
@@ -262,12 +567,30 @@ class SignGloveViewModel(application: Application) : AndroidViewModel(applicatio
         }
         viewModelScope.launch {
             bleManager.connectionState.collect { connState ->
+                if (connState == BleConnectionState.DISCONNECTED) {
+                    audioStreamJob?.cancel()
+                    audioStreamJob = null
+                }
                 _uiState.update {
                     it.copy(
                         connectionState = connState,
                         connectedDeviceName = bleManager.connectedDeviceName.value,
                         connectedDeviceAddress = bleManager.connectedDeviceAddress.value
                     )
+                }
+            }
+        }
+        viewModelScope.launch {
+            bleManager.audioCharacteristicAvailable.collect { available ->
+                _uiState.update {
+                    it.copy(audio = it.audio.copy(audioCharacteristicAvailable = available))
+                }
+            }
+        }
+        viewModelScope.launch {
+            ttsSynthesizer.engineState.collect { engineState ->
+                _uiState.update {
+                    it.copy(audio = it.audio.copy(ttsEngineState = engineState))
                 }
             }
         }
@@ -439,6 +762,8 @@ class SignGloveViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     override fun onCleared() {
+        audioStreamJob?.cancel()
+        ttsSynthesizer.release()
         bleManager.release()
         super.onCleared()
     }
@@ -449,5 +774,9 @@ class SignGloveViewModel(application: Application) : AndroidViewModel(applicatio
         private const val KEY_HAS_FLAT = "has_flat"
         private const val KEY_HAS_BENT = "has_bent"
         const val CHART_CAPACITY = 150
+
+        // ~180 ms pre-buffer at 16 kHz mono 16-bit (32,000 B/s) to fill ESP32 AUDIO_START_BYTES cleanly
+        private const val AUDIO_PREFILL_BYTES = 5_760
+        private const val AUDIO_DRAIN_WAIT_MS = 240L
     }
 }

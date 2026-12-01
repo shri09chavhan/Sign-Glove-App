@@ -7,7 +7,7 @@ import kotlin.math.atan2
 import kotlin.math.sqrt
 
 /**
- * SignGlove BLE Protocol Contract C1.0.
+ * SignGlove BLE Protocol Contract C1.0 / C1.1.
  * Matches ESP32-C3 SuperMini / NimBLE-Arduino 2.x firmware verbatim.
  */
 object SignGloveContract {
@@ -15,6 +15,7 @@ object SignGloveContract {
     val SENSOR_UUID: UUID = UUID.fromString("7d5a0002-3b6e-4f1a-9c2d-5e8a1b4c7f90")
     val CONTROL_UUID: UUID = UUID.fromString("7d5a0003-3b6e-4f1a-9c2d-5e8a1b4c7f90")
     val STATUS_UUID: UUID = UUID.fromString("7d5a0004-3b6e-4f1a-9c2d-5e8a1b4c7f90")
+    val AUDIO_UUID: UUID = UUID.fromString("7d5a0005-3b6e-4f1a-9c2d-5e8a1b4c7f90")
     val CCCD_UUID: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
     const val DEVICE_NAME_PREFIX = "SignGlove"
@@ -22,10 +23,19 @@ object SignGloveContract {
     const val SENSOR_PACKET_BYTES = 40
     const val STATUS_PACKET_BYTES = 11
 
+    // C1.1 BLE PCM Audio constants (16 kHz mono signed 16-bit LE PCM)
+    const val AUDIO_SAMPLE_RATE_HZ = 16_000
+    const val AUDIO_BYTES_PER_SECOND = AUDIO_SAMPLE_RATE_HZ * 2
+    const val AUDIO_HEADER_BYTES = 4
+    // Capped at 240 B (<= 244 B ATT payload for ESP32 MTU 247) so Android 14+ larger MTUs never overrun BLE_ATT_PAYLOAD_MAX
+    const val AUDIO_MAX_ATT_PAYLOAD_BYTES = 240
+
     // Control opcodes written to CONTROL_UUID
     const val OPCODE_START_SENSORS: Byte = 0x01
     const val OPCODE_STOP_SENSORS: Byte = 0x02
     const val OPCODE_GET_STATUS: Byte = 0x40
+    const val OPCODE_AUDIO_START: Byte = 0x50
+    const val OPCODE_AUDIO_STOP: Byte = 0x51
     const val DEFAULT_RATE_HZ_ARG: Byte = 0x32 // 50 Hz (matches firmware log "01 32")
 
     // MPU6050 scales configured in initImu():
@@ -44,6 +54,37 @@ object SignGloveContract {
     fun stopSensorsCommand(): ByteArray = byteArrayOf(OPCODE_STOP_SENSORS)
 
     fun getStatusCommand(): ByteArray = byteArrayOf(OPCODE_GET_STATUS)
+
+    fun audioStartCommand(): ByteArray = byteArrayOf(OPCODE_AUDIO_START)
+
+    fun audioStopCommand(): ByteArray = byteArrayOf(OPCODE_AUDIO_STOP)
+
+    /**
+     * Computes maximum even PCM byte count per BLE AUDIO packet for the negotiated ATT MTU.
+     * Guarantees: totalPacketBytes > 4, totalPacketBytes <= AUDIO_MAX_ATT_PAYLOAD_BYTES, and (pcmBytes & 1) == 0.
+     */
+    fun computeAudioPcmChunkBytes(negotiatedMtu: Int): Int {
+        val maxPayload = minOf((negotiatedMtu - 3).coerceAtLeast(20), AUDIO_MAX_ATT_PAYLOAD_BYTES)
+        val rawPcm = (maxPayload - AUDIO_HEADER_BYTES).coerceAtLeast(2)
+        return rawPcm and 1.inv() // enforce even byte count (16-bit samples)
+    }
+
+    /**
+     * Builds a C1.1 AUDIO characteristic payload:
+     *   bytes 0..3: uint32_t seq (little-endian, strictly increasing)
+     *   bytes 4..N: 16 kHz mono signed 16-bit LE PCM (even length)
+     */
+    fun buildAudioPacket(seq: Long, pcmData: ByteArray, offset: Int, length: Int): ByteArray {
+        val evenLen = length and 1.inv()
+        require(evenLen >= 2) { "Audio PCM slice must contain at least 1 sample (2 bytes)" }
+        val packet = ByteArray(AUDIO_HEADER_BYTES + evenLen)
+        packet[0] = (seq and 0xFF).toByte()
+        packet[1] = ((seq ushr 8) and 0xFF).toByte()
+        packet[2] = ((seq ushr 16) and 0xFF).toByte()
+        packet[3] = ((seq ushr 24) and 0xFF).toByte()
+        pcmData.copyInto(packet, destinationOffset = AUDIO_HEADER_BYTES, startIndex = offset, endIndex = offset + evenLen)
+        return packet
+    }
 
     /**
      * Decodes a packed 40-byte little-endian C1.0 SensorPacket:
@@ -215,6 +256,7 @@ data class StatusPacket(
     }
     val imu1Ok: Boolean get() = (flags and 0x01) != 0
     val imu2Ok: Boolean get() = (flags and 0x02) != 0
+    val hasAudioPlayback: Boolean get() = (caps and 0x01) != 0
     val firmwareVersion: String get() = "v$fwMajor.$fwMinor"
     val hasBatteryReading: Boolean get() = batteryMv > 0
 
